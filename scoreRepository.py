@@ -14,15 +14,25 @@ Requires python3 (standard library only) and the `jq` binary on PATH
 Usage:
   python3 scoreRepository.py --client sjyq.oozvia
   python3 scoreRepository.py --consortium oaem --max 200
+  python3 scoreRepository.py --client vjhc.dataverseno --view compare
   python3 scoreRepository.py --config config.json
+
+Metadata view (--view, or "view" in config.json), as in the web tool:
+  original  the metadata as deposited (default)
+  enriched  DataCite's enriched view of the same records (enriched=true: its
+            metadata enrichments — ROR ids on affiliations and funders, refined
+            resource types — applied on the fly; the deposited record is unchanged)
+  compare   both: the sample is scored as deposited AND in its enriched view
+            (twice the API calls), so each score shows the gain enrichment brings
 
 Output matches the MGC score-archive conventions exactly (one folder per
 repository, the layout the MGC history tooling reads):
   reports/<client-id>/<stem>_useCaseReport__YYYY-MM-DDThh.json   per-run snapshot
   reports/<client-id>/<stem>_useCaseHistory.json                 all runs of the series
-where <stem> is the client id plus a query-derived label when a filter is set,
-so filtered runs form their own series. The history file is re-derived from the
-snapshots after every run — snapshots are canonical, histories are derived.
+where <stem> is the client id plus a query-derived label when a filter is set and
+the view name when it is not `original`, so filtered or enriched runs form their
+own series. The history file is re-derived from the snapshots after every run —
+snapshots are canonical, histories are derived.
 """
 
 import argparse
@@ -104,15 +114,18 @@ def fetch_client_meta(client_id):
         return {'name': client_id}
 
 
-def fetch_records(client_id, cap, random_sample, resource_type, query):
+def fetch_records(client_id, cap, random_sample, resource_type, query, enriched=False):
     """Sample records, mirroring completeness.html's fetchRepo: peek at the matching
     total, fall back to a deterministic fetch when everything fits within the cap,
-    otherwise draw independent random pages and deduplicate by DOI."""
+    otherwise draw independent random pages and deduplicate by DOI. With `enriched`
+    the records come back in DataCite's enriched view (enriched=true)."""
     filt = ''
     if resource_type:
         filt += f'&resource-type-id={urllib.parse.quote(resource_type)}'
     if query:
         filt += f'&query={urllib.parse.quote(query)}'
+    if enriched:
+        filt += '&enriched=true'   # DataCite's enriched view of each record (the deposited metadata is unchanged)
     page_size = min(1000, cap)
     records, seen = [], set()
     matching = None
@@ -156,6 +169,86 @@ def fetch_records(client_id, cap, random_sample, resource_type, query):
             page += 1
         print(f'    fetched {len(records)} of {min(cap, matching or cap)}…', flush=True)
     return records[:cap], matching, effective_random
+
+
+# ---------- metadata view: original / enriched / compare ----------
+# DataCite can apply its metadata enrichments (ROR ids on affiliations and funders, more
+# specific resource types, …) to records on the fly with enriched=true; the deposited record
+# is not changed, and enriched records list the applied enrichment ids under
+# relationships.enrichments. https://support.datacite.org/docs/metadata-enrichments
+VIEWS = ('original', 'enriched', 'compare')
+
+
+def norm_view(value, where='view'):
+    """'original' | 'enriched' | 'compare' (case-insensitive; empty/None = original)."""
+    v = (str(value).strip().lower() if value is not None else '') or 'original'
+    if v not in VIEWS:
+        sys.exit(f'{where}: unknown metadata view {value!r} — use one of {", ".join(VIEWS)}')
+    return v
+
+
+def fetch_enriched_for_ids(ids):
+    """The ENRICHED view of exactly these DOIs, as {id: record}. `ids=` rejects
+    enriched=true (DataCite answers 400), but a query on the id field accepts it, so
+    each batch of 100 DOIs goes as query=id:("a" OR "b" …)&enriched=true — the web
+    tool's fetchEnrichedForIds. A DOI the API does not return is simply absent."""
+    out = {}
+    chunk_size = 100
+    for i in range(0, len(ids), chunk_size):
+        chunk = ids[i:i + chunk_size]
+        q = 'id:(' + ' OR '.join('"' + re.sub(r'([\\"])', r'\\\1', str(d)) + '"' for d in chunk) + ')'
+        d = api_get(f'/dois?query={urllib.parse.quote(q)}&page%5Bsize%5D={len(chunk)}'
+                    '&enriched=true&affiliation=true&publisher=true&disable-facets=true')
+        for rec in d.get('data', []):
+            out[rec['id']] = rec
+        if len(ids) > chunk_size:
+            print(f'    enriched view: {min(i + len(chunk), len(ids))} of {len(ids)}…', flush=True)
+    return out
+
+
+def align_enriched(records, by_id):
+    """Align the enriched view to the original sample record for record, so both views
+    score the same set. A DOI the enriched fetch did not return keeps its original
+    record; the count of those is returned as `missing`."""
+    aligned, missing = [], 0
+    for r in records:
+        e = by_id.get(r['id'])
+        if e is None:
+            missing += 1
+            e = r
+        aligned.append(e)
+    return aligned, missing
+
+
+def count_enriched(records):
+    """Records for which DataCite reports at least one enrichment record."""
+    n = 0
+    for r in records:
+        data = (((r.get('relationships') or {}).get('enrichments') or {}).get('data'))
+        if isinstance(data, list) and data:
+            n += 1
+    return n
+
+
+def canon_attrs(x):
+    """Attributes with keys sorted and the API's contentUrl null-vs-[] quirk dropped."""
+    if isinstance(x, list):
+        return [canon_attrs(v) for v in x]
+    if isinstance(x, dict):
+        return {k: canon_attrs(x[k]) for k in sorted(x) if k != 'contentUrl'}
+    return x
+
+
+def count_changed(records, enriched):
+    """An enrichment record is not always APPLIED: DataCite skips it when the depositor
+    changed the targeted field after the enrichment was made (or the result would be
+    invalid), yet the record still lists it under relationships.enrichments. So Compare
+    also counts the records whose enriched attributes really differ from the original."""
+    n = 0
+    for a, b in zip(records, enriched):
+        if a is not b and canon_attrs(a.get('attributes')) != canon_attrs(b.get('attributes')):
+            n += 1
+    return n
 
 
 def count_expr(q):
@@ -247,8 +340,18 @@ def weighted_total(by_code, codes):
     return total_score / total_count if total_count else 0.0
 
 
-def build_report(client_id, repo_name, by_code, spirals, records, matching, used_random, query, stamp):
-    """The useCaseReport JSON — same structure the web tool downloads."""
+def build_report(client_id, repo_name, by_code, spirals, records, matching, used_random, query, stamp,
+                 view='original', by_code_enriched=None, enriched_count=None, changed_count=None,
+                 enriched_missing=0):
+    """The useCaseReport JSON — same structure the web tool downloads (its buildReport).
+
+    view 'original': unchanged layout. 'enriched': the scores ARE the enriched view;
+    repository.metadataView and enrichedRecords say so. 'compare': the scores are the
+    original ones and the enriched view's ride along — fairTotalEnriched & co. in the
+    repository block, an `enriched` {average, exist, complete} block per use case, and
+    `enrichedCompleteness` per concept — plus changedRecords (records whose enriched
+    attributes really differ) and enrichedMissing (DOIs the enriched fetch did not
+    return, scored as deposited) when non-zero."""
     # floor(x·10⁴+0.5): JS Math.round semantics (half UP) — Python's round() banker's-rounds
     # halves down (0.53125 -> 0.5312 vs the web tool's 0.5313), breaking report identity
     rnd = lambda x: int(x * 10000 + 0.5) / 10000
@@ -256,13 +359,14 @@ def build_report(client_id, repo_name, by_code, spirals, records, matching, used
     repo_total = matching if matching is not None else analyzed
     sampling = (('random sample' if used_random else 'sequential sample')
                 if repo_total > analyzed else 'all records')
+    cmp = view == 'compare' and by_code_enriched is not None
     use_cases = []
     for s in spirals:
         e = by_code.get(s['code'])
         if not e:
             continue
         res = e['res']
-        use_cases.append({
+        uc = {
             'code': s['code'],
             'title': s['title'],
             'dialect': s['dialect'],
@@ -274,22 +378,49 @@ def build_report(client_id, repo_name, by_code, spirals, records, matching, used
             'items': [{'concept': i['concept'],
                        'completeness': None if i['errored'] else rnd(i['comp'])}
                       for i in res['items']],
-        })
-    return {
-        'repository': {
-            'id': client_id,
-            'name': repo_name or client_id,
-            'dateTime': stamp,
-            'records': analyzed,
-            'totalInRepository': repo_total,
-            'sampling': sampling,
-            'query': query or '',
-            'fairTotal': rnd(weighted_total(by_code, GROUPS['FAIR'])),
-            'projectsTotal': rnd(weighted_total(by_code, GROUPS['Projects'])),
-            'shareTotal': rnd(weighted_total(by_code, GROUPS['SHARE'])),
-        },
-        'useCases': use_cases,
+        }
+        # Compare: the enriched view's scores ride along per use case and per concept
+        ee = by_code_enriched.get(s['code']) if cmp else None
+        if ee:
+            res_e = ee['res']
+            e_map = {i['concept']: i for i in res_e['items']}
+            uc['enriched'] = {'average': rnd(res_e['average']), 'exist': res_e['exist'],
+                              'complete': res_e['complete']}
+            for it in uc['items']:
+                x = e_map.get(it['concept'])
+                it['enrichedCompleteness'] = rnd(x['comp']) if (x and not x['errored']) else None
+        use_cases.append(uc)
+    repository = {
+        'id': client_id,
+        'name': repo_name or client_id,
+        'dateTime': stamp,
+        'records': analyzed,
+        'totalInRepository': repo_total,
+        'sampling': sampling,
     }
+    if view != 'original':
+        # enriched: the scores above are of DataCite's enriched view · compare: the scores
+        # are original, the enriched ones sit beside them. (The web tool also writes
+        # metadataView: "original"; here the default view's output stays byte-identical
+        # to earlier runs, and a report without the key is an original-view report.)
+        repository['metadataView'] = view
+    repository.update({
+        'query': query or '',
+        'fairTotal': rnd(weighted_total(by_code, GROUPS['FAIR'])),
+        'projectsTotal': rnd(weighted_total(by_code, GROUPS['Projects'])),
+        'shareTotal': rnd(weighted_total(by_code, GROUPS['SHARE'])),
+    })
+    if enriched_count is not None:
+        repository['enrichedRecords'] = enriched_count   # records DataCite lists enrichment records for
+    if changed_count is not None:
+        repository['changedRecords'] = changed_count     # Compare: records whose enriched view really differs
+    if enriched_missing:
+        repository['enrichedMissing'] = enriched_missing  # DOIs not returned enriched — scored as deposited
+    if cmp:
+        repository['fairTotalEnriched'] = rnd(weighted_total(by_code_enriched, GROUPS['FAIR']))
+        repository['projectsTotalEnriched'] = rnd(weighted_total(by_code_enriched, GROUPS['Projects']))
+        repository['shareTotalEnriched'] = rnd(weighted_total(by_code_enriched, GROUPS['SHARE']))
+    return {'repository': repository, 'useCases': use_cases}
 
 
 def safe_id(client_id):
@@ -307,20 +438,29 @@ def query_label(query, max_len=80):
 
 def series_label(target):
     """Filename label for a target's filters — an explicit "label" wins, else it is
-    derived from the resource type and/or query. Distinct labels = distinct series."""
+    derived from the resource type and/or query — followed by the metadata view when
+    it is not `original` (`enriched` / `compare`), so an enriched or compare run never
+    joins the series of original-view snapshots. Distinct labels = distinct series."""
     if target.get('label'):
-        return re.sub(r'_+', '_', safe_id(target['label'])).strip('_')
-    parts = []
-    if target['resource_type']:
-        parts.append(f"Resource-type-id_{safe_id(target['resource_type'])}")
-    if target['query']:
-        parts.append(query_label(target['query']))
-    return '_'.join(p for p in parts if p)
+        label = re.sub(r'_+', '_', safe_id(target['label'])).strip('_')
+    else:
+        parts = []
+        if target['resource_type']:
+            parts.append(f"Resource-type-id_{safe_id(target['resource_type'])}")
+        if target['query']:
+            parts.append(query_label(target['query']))
+        label = '_'.join(p for p in parts if p)
+    view = target.get('view') or 'original'
+    if view != 'original':
+        label = f'{label}_{view}' if label else view
+    return label
 
 
-def build_history(dest, stem, repo_id, label):
+def build_history(dest, stem, repo_id, label, view='original'):
     """Re-derive <stem>_useCaseHistory.json from this series' snapshots — the same
-    structure the MGC score archive uses (snapshots canonical, histories derived)."""
+    structure the MGC score archive uses (snapshots canonical, histories derived).
+    The repository block names the series (queryLabel) and, when it is not the
+    original one, the metadata view its snapshots score (metadataView)."""
     snap_re = re.compile(re.escape(stem) + r'_useCaseReport__(\d{4}-\d{2}-\d{2}T\d{2})\.json$')
     snaps = sorted((m.group(1), p) for p in dest.iterdir()
                    if (m := snap_re.fullmatch(p.name)))
@@ -334,7 +474,8 @@ def build_history(dest, stem, repo_id, label):
                           'useCases': rep.get('useCases', [])})
     if not snapshots:
         return None
-    out = {'repository': {'id': repo_id, **({'queryLabel': label} if label else {})},
+    out = {'repository': {'id': repo_id, **({'queryLabel': label} if label else {}),
+                          **({'metadataView': view} if view != 'original' else {})},
            'note': 'Derived from the snapshot useCaseReport JSONs listed in each entry; '
                    'regenerated by scoreRepository.py on every run rather than edited.',
            'snapshots': snapshots}
@@ -345,19 +486,39 @@ def build_history(dest, stem, repo_id, label):
 
 def score_one(target, spirals, out_dir, stamp):
     client_id = target['client']
+    view = target.get('view') or 'original'
     tag = f"{client_id}{' · ' + target['label'] if target.get('label') else (' · query' if target['query'] else '')}"
+    tag += f' · {view}' if view != 'original' else ''
     print(f'  {tag}: fetching…', flush=True)
+    # Enriched: ask for the enriched view in the sample fetch itself. Compare: fetch the
+    # sample as usual, then the enriched view of exactly those DOIs, so both scores sit on
+    # the same records (the web tool's run()).
     records, matching, used_random = fetch_records(
-        client_id, target['max'], target['random'], target['resource_type'], target['query'])
+        client_id, target['max'], target['random'], target['resource_type'], target['query'],
+        enriched=(view == 'enriched'))
     if not records:
         print(f'  {tag}: no matching records — skipped', flush=True)
         return None
+    enriched_records, enriched_count, changed_count, missing = None, None, None, 0
+    if view == 'enriched':
+        enriched_count = count_enriched(records)
+    elif view == 'compare':
+        print(f'  {tag}: fetching the enriched view of the same {len(records)} records…', flush=True)
+        by_id = fetch_enriched_for_ids([r['id'] for r in records])
+        enriched_records, missing = align_enriched(records, by_id)
+        enriched_count = count_enriched(enriched_records)
+        changed_count = count_changed(records, enriched_records)
     print(f'  {tag}: scoring {len(records)} records '
           f'({matching if matching is not None else "?"} matching)…', flush=True)
     by_code = score(records, spirals)
+    by_code_enriched = None
+    if enriched_records is not None:
+        print(f'  {tag}: scoring the enriched view of the same {len(records)} records…', flush=True)
+        by_code_enriched = score(enriched_records, spirals)
     meta = fetch_client_meta(client_id)
     report = build_report(client_id, meta['name'], by_code, spirals,
-                          records, matching, used_random, target['query'], stamp)
+                          records, matching, used_random, target['query'], stamp,
+                          view, by_code_enriched, enriched_count, changed_count, missing)
     safe = safe_id(client_id)
     label = series_label(target)
     stem = f'{safe}_{label}' if label else safe
@@ -365,9 +526,18 @@ def score_one(target, spirals, out_dir, stamp):
     dest.mkdir(parents=True, exist_ok=True)
     path = dest / f'{stem}_useCaseReport__{stamp}.json'
     path.write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8')
-    build_history(dest, stem, client_id, label)
-    fair = report['repository']['fairTotal']
-    print(f'  {tag}: FAIR total {fair * 100:.0f}% → {path}', flush=True)
+    build_history(dest, stem, client_id, label, view)
+    rep = report['repository']
+    fair = f"FAIR total {rep['fairTotal'] * 100:.0f}%"
+    if view == 'compare':
+        fair += f" → {rep['fairTotalEnriched'] * 100:.0f}% enriched"
+    if enriched_count is not None:
+        fair += f' · {enriched_count} of {len(records)} records have enrichment records'
+        if changed_count is not None:
+            fair += f', {changed_count} actually changed'
+        if missing:
+            fair += f', {missing} not returned enriched (original used)'
+    print(f'  {tag}: {fair} → {path}', flush=True)
     return path
 
 
@@ -411,7 +581,7 @@ def schedule_due(schedule, today=None):
 
 def make_target(entry, defaults):
     """One scoring target from a config entry (a bare client-id string, or an object
-    overriding query / resourceType / label / max / random) merged over set defaults."""
+    overriding query / resourceType / label / max / random / view) merged over set defaults."""
     if isinstance(entry, str):
         return {**defaults, 'client': entry}
     return {'client': entry.get('client') or entry.get('id') or '',
@@ -419,7 +589,9 @@ def make_target(entry, defaults):
             'random': defaults['random'] if entry.get('random') is None else bool(entry['random']),
             'resource_type': entry.get('resourceType', defaults['resource_type']),
             'query': entry.get('query', defaults['query']),
-            'label': entry.get('label', '')}
+            'label': entry.get('label', ''),
+            'view': (norm_view(entry['view'], f"config: repository {entry.get('client') or entry.get('id') or '?'} \"view\"")
+                     if entry.get('view') is not None else defaults['view'])}
 
 
 def is_active(entry):
@@ -437,18 +609,21 @@ def build_sets(args, cfg):
     or bare CLI flags become a single set."""
     # explicit CLI flags beat config values; otherwise config (set, then flat) wins
     cli = {'max': '--max' in sys.argv, 'random': '--sequential' in sys.argv,
-           'resource_type': bool(args.resource_type), 'query': bool(args.query)}
+           'resource_type': bool(args.resource_type), 'query': bool(args.query),
+           'view': '--view' in sys.argv}
 
     def defaults_from(over, base):
         return {'max': base['max'] if cli['max'] else over.get('max', base['max']),
                 'random': base['random'] if (cli['random'] or over.get('random') is None) else bool(over['random']),
                 'resource_type': base['resource_type'] if cli['resource_type'] else over.get('resourceType', base['resource_type']),
                 'query': base['query'] if cli['query'] else over.get('query', base['query']),
-                'label': ''}
+                'label': '',
+                'view': base['view'] if (cli['view'] or over.get('view') is None)
+                        else norm_view(over['view'], f"config: set {over['name']} \"view\"" if over.get('name') else 'config "view"')}
 
     base = {'max': args.max, 'random': args.random,
-            'resource_type': args.resource_type, 'query': args.query}
-    key = lambda t: (t['client'], t['resource_type'], t['query'], t['label'])
+            'resource_type': args.resource_type, 'query': args.query, 'view': args.view}
+    key = lambda t: (t['client'], t['resource_type'], t['query'], t['label'], t['view'])
 
     def targets_for(over, clients, consortium):
         d = defaults_from(over, base)
@@ -507,7 +682,9 @@ def write_manifest(sets, out_dir):
             stem = f'{safe}_{label}' if label else safe
             path = out_dir / safe / f'{stem}_useCaseHistory.json'
             if path.exists():
-                series.append({'client': t['client'], 'label': label, 'history': path.as_posix()})
+                series.append({'client': t['client'], 'label': label,
+                               **({'view': t['view']} if t['view'] != 'original' else {}),
+                               'history': path.as_posix()})
         manifest['sets'].append({'name': st['name'], 'schedule': st['schedule'], 'series': series})
     Path('docs').mkdir(exist_ok=True)
     Path('docs/sets.json').write_text(json.dumps(manifest, indent=1) + '\n', encoding='utf-8')
@@ -525,6 +702,9 @@ def main():
                     help='most-recent records instead of a random sample')
     ap.add_argument('--resource-type', default='', help='DataCite resource-type-id filter (e.g. dataset)')
     ap.add_argument('--query', default='', help='DataCite query filter (e.g. IOOS)')
+    ap.add_argument('--view', default='original', choices=VIEWS, type=lambda v: str(v).lower(),
+                    help='metadata view: original (as deposited, default), enriched (DataCite '
+                         'enriched=true), or compare (both on the same records — twice the API calls)')
     ap.add_argument('--spirals', default=str(Path(__file__).with_name('FAIR_spirals.json')),
                     help='use-case catalog (default: the FAIR_spirals.json next to this script)')
     ap.add_argument('--out', default='reports', help='output directory (default reports/)')
