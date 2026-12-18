@@ -132,20 +132,26 @@ def config_section(set_links=None):
                 body = (f'<p class="sub" style="margin:.4rem 0 .2rem">Scores every repository in the DataCite '
                         f'consortium <code>{escape(consortium)}</code> — members are resolved at scoring time.</p>')
             else:
+                # a View column only when an entry sets its own metadata view (original/enriched/compare)
+                has_view = any(isinstance(r, dict) and r.get('view') for r in repos)
                 rows = ''
                 for r in repos:
                     if isinstance(r, str):
-                        client, query, label = r, '', ''
+                        client, query, label, view = r, '', '', ''
                     else:
-                        client, query, label = r.get('client', ''), r.get('query', ''), r.get('label', '')
+                        client, query, label, view = (r.get('client', ''), r.get('query', ''),
+                                                      r.get('label', ''), r.get('view', ''))
                     rows += (f'<tr><td>{escape(client)}</td><td>{escape(query) if query else "—"}</td>'
-                             f'<td>{escape(label) if label else "—"}</td></tr>')
+                             f'<td>{escape(label) if label else "—"}</td>'
+                             + (f'<td>{escape(str(view)) if view else "—"}</td>' if has_view else '') + '</tr>')
                 detail = f'{len(repos)} repositor' + ('y' if len(repos) == 1 else 'ies')
-                body = '<table><tr><th>Client</th><th>Query</th><th>Label</th></tr>' + rows + '</table>'
+                body = ('<table><tr><th>Client</th><th>Query</th><th>Label</th>'
+                        + ('<th>View</th>' if has_view else '') + '</tr>' + rows + '</table>')
             meta = ''.join(f'<span>{x}</span>' for x in [
                 'Active' if active else 'Inactive',
                 escape(str(s.get('schedule'))) if s.get('schedule') else '',
                 f'max {s["max"]:,}' if isinstance(s.get('max'), int) else '',
+                f'view {escape(str(s["view"]))}' if s.get('view') and str(s['view']).lower() != 'original' else '',
                 detail,
             ] if x)
             name = s.get('name') or '(unnamed set)'
@@ -159,7 +165,8 @@ def config_section(set_links=None):
                 f'<div class="cfg-repos">{body}</div></details>')
     elif isinstance(cfg, dict):
         labels = {'repositories': 'Repositories', 'consortium': 'Consortium', 'schedule': 'Schedule',
-                  'max': 'Max records', 'random': 'Random sample', 'resourceType': 'Resource type', 'query': 'Query'}
+                  'max': 'Max records', 'random': 'Random sample', 'resourceType': 'Resource type', 'query': 'Query',
+                  'view': 'Metadata view'}
 
         def fmt(k, v):
             if isinstance(v, list):
@@ -257,6 +264,11 @@ Every run scores the records <b>as they are that day</b> — a rising line is re
         last = snaps[-1].get('repository') or {}
         name = last.get('name') or repo.get('id') or client_dir
         qlabel = repo.get('queryLabel') or ''
+        # metadata view of the series (scoreRepository --view): absent/original = as deposited;
+        # enriched = scores of DataCite's enriched view; compare = original scores with the
+        # enriched ones alongside (fairTotalEnriched & co. in each snapshot)
+        view = repo.get('metadataView') or 'original'
+        cmp = view == 'compare'
         viewer = ''
         if slug:
             raw = f'https://raw.githubusercontent.com/{slug}/{branch}/{hpath.as_posix()}'
@@ -264,14 +276,23 @@ Every run scores the records <b>as they are that day</b> — a rising line is re
                       f'target="_blank" rel="noopener">Open in Metrics Viewer ↗</a>')
         parts.append(f'<h2>{escape(name)}<span>{escape(repo.get("id") or client_dir)}'
                      + (f' · {escape(qlabel)}' if qlabel else '') + f'</span>{viewer}</h2>')
+        if view == 'enriched':
+            parts.append('<p class="sub" style="margin-bottom:.6rem">Scores of DataCite&rsquo;s <b>enriched</b> view of the records '
+                         '(<code>enriched=true</code>: its metadata enrichments applied on the fly) — the deposited metadata is unchanged.</p>')
+        elif cmp:
+            parts.append('<p class="sub" style="margin-bottom:.6rem">Original scores (as deposited) <b>→ enriched</b>: the same records '
+                         'with DataCite&rsquo;s metadata enrichments applied (<code>enriched=true</code>). The chart shows the original scores.</p>')
         parts.append(chart_svg(snaps))
         parts.append('<table><tr><th>Run</th><th>Records</th><th>Sampling</th><th>FAIR</th><th>Projects</th><th>SHARE</th></tr>')
+        # Compare snapshots carry both scores: show them as "original → enriched" in one cell
+        cell = lambda r, k: (f'{pct(r.get(k))} → {pct(r.get(k + "Enriched"))}'
+                             if cmp and k + 'Enriched' in r else pct(r.get(k)))
         for snap in reversed(snaps):
             r = snap.get('repository') or {}
             parts.append(f'<tr><td>{escape(str(snap.get("dateTime", "—")))}</td><td>{r.get("records", "—")}</td>'
                          f'<td style="text-align:left">{escape(str(r.get("sampling", "—")))}</td>'
-                         f'<td>{pct(r.get("fairTotal"))}</td><td>{pct(r.get("projectsTotal"))}</td>'
-                         f'<td>{pct(r.get("shareTotal"))}</td></tr>')
+                         f'<td>{cell(r, "fairTotal")}</td><td>{cell(r, "projectsTotal")}</td>'
+                         f'<td>{cell(r, "shareTotal")}</td></tr>')
         parts.append('</table>')
     parts.append('</div>')
     parts.append('<div class="foot"><div class="foot-inner">'

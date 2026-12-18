@@ -41,7 +41,7 @@ import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
-from scoreRepository import (ALL_DATACITE, GROUPS, USER_AGENT, api_get,
+from scoreRepository import (ALL_DATACITE, GROUPS, USER_AGENT, api_get, count_enriched,
                              fetch_records, score, weighted_total)
 
 ROR_API = 'https://api.ror.org/v2/organizations'
@@ -135,8 +135,9 @@ def score_org(ror_id, spirals, args):
     clients_out, rows = [], []
     for i, t in enumerate(targets, 1):
         print(f'  [{i}/{len(targets)}] {t["title"]} ({t["id"]})…', flush=True)
+        # --view enriched: the sample comes back in DataCite's enriched view (enriched=true)
         records, matching, _used_random = fetch_records(
-            t['id'], args.max, args.random, args.resource_type, query)
+            t['id'], args.max, args.random, args.resource_type, query, enriched=(args.view == 'enriched'))
         if not records:
             print('    no matching records', flush=True)
             clients_out.append({'clientId': t['id'], 'name': t['title'], 'recordsScored': 0,
@@ -150,6 +151,8 @@ def score_org(ror_id, spirals, args):
         clients_out.append({
             'clientId': t['id'], 'name': t['title'],
             'recordsScored': len(records), 'matchingTotal': matching,
+            # enriched view only: how many of the scored records DataCite lists enrichment records for
+            **({'enrichedRecords': count_enriched(records)} if args.view == 'enriched' else {}),
             'totals': {'fairTotal': rnd(tot['fair']), 'projectsTotal': rnd(tot['projects']),
                        'shareTotal': rnd(tot['share']),
                        'text': rnd(tot.get('FAIR_Text')), 'identifiers': rnd(tot.get('FAIR_Identifiers')),
@@ -172,7 +175,10 @@ def score_org(ror_id, spirals, args):
         'organization': {'ror': ror_url, 'name': name},
         'generated': datetime.now(timezone.utc).isoformat(timespec='seconds'),
         'selection': {'resourceTypeId': args.resource_type or '', 'query': args.query or '',
-                      'maxPerClient': args.max, 'random': args.random, 'totalRorRecords': total},
+                      'maxPerClient': args.max, 'random': args.random, 'totalRorRecords': total,
+                      # present only when the scores are of DataCite's enriched view (enriched=true);
+                      # absent = original metadata, as deposited — earlier reports are unchanged
+                      **({'metadataView': args.view} if args.view != 'original' else {})},
         'note': ("Each client scores a sample of the organization's ROR-identified records in that "
                  'DataCite client, as those records are at the generated time. The population is '
                  'records that already carry the ROR — the well-identified subset of the '
@@ -199,6 +205,9 @@ def main():
     ap.add_argument('--no-all', action='store_true', help="skip the All-of-DataCite reference column")
     ap.add_argument('--resource-type', default='', help='DataCite resource-type-id filter (e.g. dataset)')
     ap.add_argument('--query', default='', help='extra DataCite query, ANDed with the ROR clause')
+    ap.add_argument('--view', default='original', choices=('original', 'enriched'), type=lambda v: str(v).lower(),
+                    help="metadata view: original (as deposited, default) or enriched (DataCite's "
+                         'enriched=true view of the same records); the web tool has no compare mode here')
     ap.add_argument('--spirals', default=str(Path(__file__).with_name('FAIR_spirals.json')),
                     help='use-case catalog (default: the FAIR_spirals.json next to this script)')
     ap.add_argument('--out', default='organizationReports', help='output directory (default organizationReports/)')

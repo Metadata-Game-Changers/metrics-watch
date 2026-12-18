@@ -50,6 +50,7 @@ The simple form scores everything on one schedule:
 | `random` | `true` for a random sample; `false` for most-recent records |
 | `resourceType` | optional DataCite resource-type-id filter (e.g. `dataset`) |
 | `query` | optional DataCite query filter — filtered runs form their own series |
+| `view` | metadata view: `original` (as deposited — the default), `enriched` (DataCite's [enriched view](https://support.datacite.org/docs/metadata-enrichments) of the same records), or `compare` (both, on the same records — twice the API calls); enriched and compare runs form their own series |
 
 The config may carry `// line` and `/* block */` comments — handy for noting why
 a set exists or parking a repository you'll add later. (Editors may underline
@@ -104,8 +105,22 @@ plain client id or an object with its own filters:
   **Run workflow** button always scores every set.)
 - **A set can be a whole consortium**: give it `"consortium"` instead of (or as
   well as) `repositories`, and every member repository joins the set.
-- Set-level `max` / `random` / `resourceType` / `query` are defaults for that
-  set's repositories; entry-level values override them.
+- Set-level `max` / `random` / `resourceType` / `query` / `view` are defaults for
+  that set's repositories; entry-level values override them.
+- **Enriched metadata**: `"view": "enriched"` scores DataCite's enriched view of
+  the records (`enriched=true` — its [metadata enrichments](https://support.datacite.org/docs/metadata-enrichments),
+  such as ROR ids added to affiliations and funders, applied on the fly; the
+  deposited records are unchanged). `"view": "compare"` scores the same sample
+  both ways and writes the enriched scores beside the original ones, so each
+  run shows the gain enrichment brings — at the cost of a second set of API
+  calls for the enriched view. Either way the run forms its own series
+  (`<client>_enriched`, `<client>_compare`), never mixing with the original-view
+  series of the same repository:
+
+  ```json
+  { "name": "enrichment-gain", "view": "compare", "max": 200,
+    "repositories": ["vjhc.dataverseno", { "client": "sjyq.omytlw", "view": "enriched" }] }
+  ```
 - **Park a set without deleting it**: `"active": false` on a set (or on a
   repository entry) skips it — runs note it as "Inactive (skipped)", it drops
   out of `docs/sets.json`, and its stanza stays in the config for the day you
@@ -133,14 +148,23 @@ docs/index.html                                                trend page over a
 ```
 
 `<stem>` is the client id, plus a filter-derived label when `resourceType` or
-`query` is set, so filtered series never mix with whole-repository series.
+`query` is set, plus the view name when `view` is `enriched` or `compare`
+(e.g. `vjhc.dataverseno_compare`, `iris.iris_datasets_enriched`), so filtered or
+enriched series never mix with whole-repository original-view series.
 Snapshots are canonical; the history file is re-derived from them on every run.
 
 The snapshot JSON is exactly what the Metadata Completeness web tool's
 **⬇ Data (JSON)** button downloads — `{repository: {…run stats, fairTotal,
 projectsTotal, shareTotal}, useCases: [{code, title, average, items: [{concept,
 completeness}]}]}` — and the history file matches the MGC score-archive format,
-so existing MGC tooling reads both.
+so existing MGC tooling reads both. An enriched or compare run adds the web
+tool's view fields: `repository.metadataView` and `enrichedRecords` (records
+DataCite lists enrichment records for); in compare also `changedRecords`
+(records whose enriched metadata really differs — DataCite skips an enrichment
+once the record was edited after it was made), `fairTotalEnriched` /
+`projectsTotalEnriched` / `shareTotalEnriched`, an `enriched: {average, exist,
+complete}` block per use case and `enrichedCompleteness` per concept. The
+history's `repository` block records the series' `metadataView` too.
 
 ## Running locally
 
@@ -150,9 +174,15 @@ Requires python3 (standard library only) and [jq](https://jqlang.org/download/)
 ```
 python3 scoreRepository.py --client sjyq.oozvia
 python3 scoreRepository.py --consortium oaem --max 200
+python3 scoreRepository.py --client vjhc.dataverseno --max 100 --view compare
 python3 scoreRepository.py --config config.json
 python3 makeTrendPage.py
 ```
+
+`--view enriched` scores DataCite's enriched view of the sample; `--view compare`
+fetches the sample as deposited and then the enriched view of the same DOIs
+(doubling the API calls) and reports both scores side by side. The flag
+overrides any `view` in the config.
 
 ### Scoring organizations (batch Organization Completeness)
 
@@ -175,8 +205,10 @@ gets a per-run report JSON (the same structure the web tool downloads) under
 `organizationSummary__<stamp>.csv` — one row per organization × client, the web
 tool's Data Summary columns, ready for cross-organization analysis. Options
 mirror `scoreRepository.py` (`--max`, `--sequential`, `--resource-type`,
-`--query`), plus `--top N` clients per organization and `--no-all` to skip the
-reference column.
+`--query`, and `--view enriched` to score DataCite's enriched view of the
+records — noted as `selection.metadataView` in the report, with
+`enrichedRecords` per client), plus `--top N` clients per organization and
+`--no-all` to skip the reference column.
 
 ### Crossref tooling
 
